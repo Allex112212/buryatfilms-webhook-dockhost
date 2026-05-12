@@ -28,6 +28,7 @@ logging.getLogger("payment_bot").setLevel(logging.DEBUG)
 # Получение настроек из переменных окружения
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 LAVA_API_KEY = os.getenv("LAVA_API_KEY")
+LAVA_OFFER_ID = os.getenv("LAVA_OFFER_ID", "4e5762c9-3201-4bc3-90b3-7de2c9ef324f")
 CHANNEL_ID = os.getenv("CHANNEL_ID")
 ADMIN_ID = os.getenv("ADMIN_ID")
 DB_PATH = DATA_DIR / "lava_payments.db"
@@ -126,6 +127,10 @@ def get_available_subscriptions():
         for item in data.get("items", []):
             if item.get("type") == "SUBSCRIPTION":
                 for offer in item.get("offers", []):
+                    # Фильтруем по offer_id
+                    if offer.get("id") != LAVA_OFFER_ID:
+                        continue
+                        
                     # Группируем цены по периодичности
                     prices_by_period = {}
                     for price in offer["prices"]:
