@@ -163,6 +163,47 @@ class PaymentTests(unittest.TestCase):
         self.assertGreaterEqual(reply.status_code, 500)
         self.assertEqual(self.payment_count("storage-down"), 0)
 
+    def test_abandoned_checkouts_do_not_notify_or_change_access(self):
+        self.register_contract("paid-before-abandonment")
+        self.assertEqual(self.event("payment.success", "paid-before-abandonment").status_code, 200)
+        before = self.membership()
+        self.register_contract("known-abandonment")
+        for contract in ("known-abandonment", "unmatched-abandonment", "unmatched-abandonment"):
+            reply = self.event(
+                "payment.failed", contract, status="subscription-failed",
+                errorMessage="Payment window is opened but not completed",
+            )
+            self.assertEqual(reply.json(), {"status": "ignored"})
+            self.assertEqual(self.payment_count(contract), 0)
+        self.assertEqual(self.membership(), before)
+
+        self.register_contract("declined-payment")
+        reply = self.event("payment.failed", "declined-payment", errorMessage="Card declined")
+        self.assertEqual(reply.json(), {"status": "success"})
+        with closing(sqlite3.connect(self.web.DB_PATH)) as conn:
+            actions = conn.execute(
+                "SELECT action FROM telegram_delivery_queue WHERE payment_id = "
+                "(SELECT id FROM payments WHERE contract_id = ?) ORDER BY action",
+                ("declined-payment",),
+            ).fetchall()
+        self.assertEqual(actions, [("admin",), ("message",)])
+
+    def test_webhook_retries_temporary_sqlite_lock(self):
+        error = sqlite3.OperationalError("database is locked")
+        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        persist = self.web.persist_payment_event
+        self.register_contract("locked-payment")
+        def lock_once(*args):
+            if mocked.call_count == 1:
+                raise error
+            return persist(*args)
+
+        with patch.object(self.web, "persist_payment_event", side_effect=lock_once) as mocked:
+            reply = self.event("payment.success", "locked-payment")
+        self.assertEqual(reply.json(), {"status": "success"})
+        self.assertEqual(mocked.call_count, 2)
+        self.assertEqual(self.payment_count("locked-payment"), 1)
+
     def test_unknown_events_and_missing_payment_links(self):
         unknown = self.client.post("/lava/payment", json={"eventType": "future.event"}, auth=self.auth)
         self.assertEqual(unknown.status_code, 200, unknown.text)

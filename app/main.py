@@ -39,6 +39,7 @@ PASSWORD = os.getenv("WEBHOOK_PASSWORD")
 PAID_EVENTS = {"payment.success", "subscription.recurring.payment.success"}
 ENDING_EVENTS = {"subscription.cancelled", "subscription.recurring.payment.failed"}
 KNOWN_EVENTS = PAID_EVENTS | ENDING_EVENTS | {"payment.failed"}
+ABANDONED_CHECKOUT = "payment window is opened but not completed"
 APPLIED = 1
 NEEDS_DETAILS = 2
 AMBIGUOUS_HISTORY = 3
@@ -560,14 +561,26 @@ async def lava_webhook(request: Request, _: str = Depends(verify_credentials)):
     except (UnicodeError, ValueError, ValidationError):
         raise HTTPException(status_code=400, detail="Некорректное платёжное событие") from None
 
-    try:
-        result = await asyncio.to_thread(
-            persist_payment_event, payload, raw_data, data, datetime.now(timezone.utc),
-        )
-    except Exception:
-        logger.error("Не удалось сохранить платёжное событие")
-        raise HTTPException(status_code=503, detail="Не удалось сохранить событие") from None
-    return {"status": result}
+    # Lava reports an abandoned checkout as a failed payment. There is no charge
+    # or subscription change to apply, even if an invoice is linked to a user.
+    if event_type == "payment.failed" and (payload.errorMessage or "").strip().casefold() == ABANDONED_CHECKOUT:
+        return {"status": "ignored"}
+
+    received_at = datetime.now(timezone.utc)
+    for attempt in range(2):
+        try:
+            result = await asyncio.to_thread(persist_payment_event, payload, raw_data, data, received_at)
+            return {"status": result}
+        except Exception as exc:
+            sqlite_code = getattr(exc, "sqlite_errorcode", None)
+            if attempt == 0 and sqlite_code is not None and (sqlite_code & 0xFF) in (
+                sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+            ):
+                await asyncio.sleep(0.1)
+                continue
+            logger.error("Не удалось сохранить платёжное событие (%s, SQLite: %s)",
+                         type(exc).__name__, getattr(exc, "sqlite_errorname", None))
+            raise HTTPException(status_code=503, detail="Не удалось сохранить событие") from None
 
 
 @app.post("/shorten")
